@@ -1,11 +1,12 @@
 
 import os
 import re
-import shutil
-import zipfile
+import sys
 import asyncio
 import logging
 import tempfile
+import shutil
+import zipfile
 
 from collections import defaultdict
 from telegram import Update
@@ -32,14 +33,14 @@ BATCH_WAIT_SECONDS = 5
 # =====================================
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
 logger = logging.getLogger(__name__)
 
 # =====================================
-# USER BATCH STORAGE
+# USER QUEUE
 # =====================================
 
 user_queues = defaultdict(list)
@@ -47,7 +48,7 @@ user_tasks = {}
 user_locks = defaultdict(asyncio.Lock)
 
 # =====================================
-# FIREBASE DATABASE URL PATTERN
+# FIREBASE DATABASE URL
 # =====================================
 
 FIREBASE_PATTERN = re.compile(
@@ -58,25 +59,28 @@ FIREBASE_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+
 # =====================================
-# URL EXTRACTION
+# EXTRACT URLS
 # =====================================
 
 def extract_urls(data):
+
     results = set()
 
     for encoding in ("utf-8", "utf-16le"):
+
         try:
             text = data.decode(
                 encoding,
                 errors="ignore"
             ).encode("utf-8")
+
         except Exception:
             continue
 
-        matches = FIREBASE_PATTERN.findall(text)
+        for match in FIREBASE_PATTERN.findall(text):
 
-        for match in matches:
             url = match.decode(
                 "utf-8",
                 errors="ignore"
@@ -88,7 +92,7 @@ def extract_urls(data):
 
 
 # =====================================
-# APK SCANNER
+# SCAN APK
 # =====================================
 
 def scan_apk(apk_path):
@@ -96,7 +100,7 @@ def scan_apk(apk_path):
     urls = set()
 
     if not zipfile.is_zipfile(apk_path):
-        raise ValueError("Invalid APK archive")
+        raise ValueError("Invalid APK file")
 
     with zipfile.ZipFile(apk_path, "r") as apk:
 
@@ -110,12 +114,14 @@ def scan_apk(apk_path):
             if info.filename not in allowed_files:
                 continue
 
-            # Protect against unusually large archive members
             if info.file_size > 15 * 1024 * 1024:
                 continue
 
             with apk.open(info) as source:
-                data = source.read(15 * 1024 * 1024 + 1)
+
+                data = source.read(
+                    15 * 1024 * 1024 + 1
+                )
 
             if len(data) > 15 * 1024 * 1024:
                 continue
@@ -126,7 +132,7 @@ def scan_apk(apk_path):
 
 
 # =====================================
-# START COMMAND
+# START
 # =====================================
 
 async def start(update, context):
@@ -134,30 +140,30 @@ async def start(update, context):
     await update.message.reply_text(
         "🔥 FIREBASE URL EXTRACTOR\n\n"
         "Send multiple authorized APK files.\n\n"
-        "Automatic features:\n"
-        "• Multiple APK upload\n"
-        "• Automatic batch scanning\n"
+        "Features:\n"
+        "• Automatic APK scanning\n"
         "• Firebase Database URLs only\n"
-        "• Duplicate URL removal\n"
-        "• One combined TXT report\n\n"
-        "Upload APKs and wait 5 seconds after "
-        "your last upload.\n\n"
+        "• Duplicate removal\n"
+        "• Combined TXT report\n\n"
+        "Upload APKs and wait 5 seconds "
+        "after your last upload.\n\n"
         "Commands:\n"
         "/start - Start bot\n"
-        "/status - Check pending APKs\n"
-        "/cancel - Clear pending APKs"
+        "/status - Pending APK count\n"
+        "/cancel - Cancel current batch"
     )
 
 
 # =====================================
-# STATUS COMMAND
+# STATUS
 # =====================================
 
 async def status(update, context):
 
     user_id = update.effective_user.id
 
-    count = len(user_queues[user_id])
+    async with user_locks[user_id]:
+        count = len(user_queues[user_id])
 
     await update.message.reply_text(
         f"📦 Pending APKs: {count}"
@@ -165,38 +171,41 @@ async def status(update, context):
 
 
 # =====================================
-# CANCEL COMMAND
+# CANCEL
 # =====================================
 
 async def cancel(update, context):
 
     user_id = update.effective_user.id
 
-    task = user_tasks.get(user_id)
-
-    if task and not task.done():
-        task.cancel()
-
     async with user_locks[user_id]:
 
-        queue = user_queues.pop(user_id, [])
+        task = user_tasks.get(user_id)
 
-        for item in queue:
-            shutil.rmtree(
-                item["directory"],
-                ignore_errors=True
-            )
+        if task and not task.done():
+            task.cancel()
+
+        batch = user_queues.pop(user_id, [])
+        user_tasks.pop(user_id, None)
+
+    for item in batch:
+        shutil.rmtree(
+            item["directory"],
+            ignore_errors=True
+        )
 
     await update.message.reply_text(
-        "🗑 Pending batch cleared."
+        "🗑 Batch cancelled and temporary files cleared."
     )
 
 
 # =====================================
-# BATCH PROCESSOR
+# PROCESS BATCH
 # =====================================
 
 async def process_batch(user_id, context):
+
+    batch = []
 
     try:
 
@@ -211,10 +220,12 @@ async def process_batch(user_id, context):
 
             user_tasks.pop(user_id, None)
 
+        chat_id = batch[0]["chat_id"]
+
         await context.bot.send_message(
-            chat_id=batch[0]["chat_id"],
+            chat_id=chat_id,
             text=(
-                "🔍 Scanning batch...\n"
+                "🔍 Scanning APK batch...\n"
                 f"Total APKs: {len(batch)}"
             )
         )
@@ -226,6 +237,7 @@ async def process_batch(user_id, context):
         for item in batch:
 
             try:
+
                 urls = await asyncio.to_thread(
                     scan_apk,
                     item["path"]
@@ -234,21 +246,17 @@ async def process_batch(user_id, context):
                 all_urls.update(urls)
                 successful += 1
 
-            except Exception as error:
+            except Exception:
 
                 failed += 1
 
-                logger.warning(
-                    "APK scan failed: %s",
-                    error
+                logger.exception(
+                    "Failed APK: %s",
+                    item["name"]
                 )
 
-        # =================================
-        # GENERATE COMBINED REPORT
-        # =================================
-
         output_dir = tempfile.mkdtemp(
-            prefix="firebase_report_"
+            prefix="firebase_result_"
         )
 
         output_path = os.path.join(
@@ -256,87 +264,90 @@ async def process_batch(user_id, context):
             "firebase_urls.txt"
         )
 
-        with open(
-            output_path,
-            "w",
-            encoding="utf-8"
-        ) as file:
+        try:
 
-            file.write(
-                "FIREBASE DATABASE URL REPORT\n"
-            )
-
-            file.write("=" * 40 + "\n\n")
-
-            file.write(
-                f"Total APKs: {len(batch)}\n"
-            )
-
-            file.write(
-                f"Successful: {successful}\n"
-            )
-
-            file.write(
-                f"Failed: {failed}\n"
-            )
-
-            file.write(
-                f"Unique URLs: {len(all_urls)}\n\n"
-            )
-
-            file.write(
-                "EXTRACTED FIREBASE DATABASE URLS\n"
-            )
-
-            file.write("=" * 40 + "\n\n")
-
-            for index, url in enumerate(
-                sorted(all_urls),
-                start=1
-            ):
+            with open(
+                output_path,
+                "w",
+                encoding="utf-8"
+            ) as file:
 
                 file.write(
-                    f"{index}. {url}\n"
+                    "FIREBASE DATABASE URL REPORT\n"
                 )
 
-            if not all_urls:
+                file.write("=" * 40 + "\n\n")
+
                 file.write(
-                    "No Firebase Database URLs found.\n"
-                )
-
-        # =================================
-        # SEND ONE COMBINED RESULT
-        # =================================
-
-        with open(output_path, "rb") as result:
-
-            await context.bot.send_document(
-                chat_id=batch[0]["chat_id"],
-                document=result,
-                filename="firebase_urls.txt",
-                caption=(
-                    "✅ BATCH SCAN COMPLETED\n\n"
                     f"Total APKs: {len(batch)}\n"
-                    f"Successful: {successful}\n"
-                    f"Failed: {failed}\n"
-                    f"Unique Firebase URLs: "
-                    f"{len(all_urls)}"
                 )
-            )
 
-        shutil.rmtree(
-            output_dir,
-            ignore_errors=True
-        )
+                file.write(
+                    f"Successful: {successful}\n"
+                )
+
+                file.write(
+                    f"Failed: {failed}\n"
+                )
+
+                file.write(
+                    f"Unique URLs: {len(all_urls)}\n\n"
+                )
+
+                file.write(
+                    "FIREBASE DATABASE URLS\n"
+                )
+
+                file.write("=" * 40 + "\n\n")
+
+                for index, url in enumerate(
+                    sorted(all_urls),
+                    1
+                ):
+
+                    file.write(
+                        f"{index}. {url}\n"
+                    )
+
+                if not all_urls:
+                    file.write(
+                        "No Firebase Database URLs found.\n"
+                    )
+
+            with open(output_path, "rb") as result:
+
+                await context.bot.send_document(
+                    chat_id=chat_id,
+                    document=result,
+                    filename="firebase_urls.txt",
+                    caption=(
+                        "✅ BATCH SCAN COMPLETED\n\n"
+                        f"Total APKs: {len(batch)}\n"
+                        f"Successful: {successful}\n"
+                        f"Failed: {failed}\n"
+                        f"Unique URLs: {len(all_urls)}"
+                    )
+                )
+
+        finally:
+
+            shutil.rmtree(
+                output_dir,
+                ignore_errors=True
+            )
 
     except asyncio.CancelledError:
+
+        logger.info(
+            "Batch cancelled for user %s",
+            user_id
+        )
+
         raise
 
     except Exception:
 
-        logger.exception(
-            "Batch processing error"
-        )
+        logger.exception("Batch processing error")
 
         await context.bot.send_message(
             chat_id=user_id,
@@ -345,24 +356,22 @@ async def process_batch(user_id, context):
 
     finally:
 
-        if "batch" in locals():
+        for item in batch:
 
-            for item in batch:
-                shutil.rmtree(
-                    item["directory"],
-                    ignore_errors=True
-                )
+            shutil.rmtree(
+                item["directory"],
+                ignore_errors=True
+            )
 
 
 # =====================================
-# AUTOMATIC APK UPLOAD
+# RECEIVE APK AUTOMATICALLY
 # =====================================
 
 async def receive_apk(update, context):
 
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
-
     document = update.message.document
 
     if not document:
@@ -389,37 +398,35 @@ async def receive_apk(update, context):
 
         return
 
-    async with user_locks[user_id]:
+    temp_dir = tempfile.mkdtemp(
+        prefix="firebase_apk_"
+    )
 
-        if len(user_queues[user_id]) >= MAX_BATCH_APKS:
+    apk_path = os.path.join(
+        temp_dir,
+        "uploaded.apk"
+    )
 
-            await update.message.reply_text(
-                "❌ Maximum 25 APKs per batch."
-            )
+    try:
 
-            return
-
-        temp_dir = tempfile.mkdtemp(
-            prefix="firebase_apk_"
+        telegram_file = await context.bot.get_file(
+            document.file_id
         )
 
-        apk_path = os.path.join(
-            temp_dir,
-            "uploaded.apk"
+        await telegram_file.download_to_drive(
+            custom_path=apk_path
         )
 
-        try:
+        if not zipfile.is_zipfile(apk_path):
+            raise ValueError("Invalid APK archive")
 
-            telegram_file = await context.bot.get_file(
-                document.file_id
-            )
+        async with user_locks[user_id]:
 
-            await telegram_file.download_to_drive(
-                custom_path=apk_path
-            )
+            if len(user_queues[user_id]) >= MAX_BATCH_APKS:
 
-            if not zipfile.is_zipfile(apk_path):
-                raise ValueError("Invalid APK archive")
+                raise ValueError(
+                    "Maximum 25 APKs per batch"
+                )
 
             user_queues[user_id].append({
                 "path": apk_path,
@@ -428,54 +435,50 @@ async def receive_apk(update, context):
                 "chat_id": chat_id
             })
 
-        except Exception:
+            count = len(user_queues[user_id])
 
-            shutil.rmtree(
-                temp_dir,
-                ignore_errors=True
+            old_task = user_tasks.get(user_id)
+
+            if old_task and not old_task.done():
+                old_task.cancel()
+
+            user_tasks[user_id] = (
+                context.application.create_task(
+                    process_batch(user_id, context)
+                )
             )
-
-            logger.exception(
-                "APK upload failed"
-            )
-
-            await update.message.reply_text(
-                "❌ APK upload failed."
-            )
-
-            return
-
-        count = len(user_queues[user_id])
 
         await update.message.reply_text(
             f"✅ APK received: {filename}\n\n"
-            f"📦 Total APKs in batch: {count}\n"
-            f"⏳ Automatic scanning will start "
+            f"📦 Total APKs: {count}\n"
+            f"⏳ Automatic batch scanning starts "
             f"{BATCH_WAIT_SECONDS} seconds after "
             f"the last upload."
         )
 
-        old_task = user_tasks.get(user_id)
+    except Exception as error:
 
-        if old_task and not old_task.done():
-            old_task.cancel()
+        shutil.rmtree(
+            temp_dir,
+            ignore_errors=True
+        )
 
-        user_tasks[user_id] = (
-            context.application.create_task(
-                process_batch(user_id, context)
-            )
+        logger.exception("APK upload failed")
+
+        await update.message.reply_text(
+            f"❌ Upload failed: {error}"
         )
 
 
 # =====================================
-# MAIN
+# MAIN APPLICATION
 # =====================================
 
 def main():
 
     if not BOT_TOKEN:
         raise RuntimeError(
-            "BOT_TOKEN environment variable missing"
+            "BOT_TOKEN environment variable is missing"
         )
 
     app = (
@@ -504,14 +507,37 @@ def main():
     )
 
     logger.info(
-        "Firebase URL Extractor started"
+        "Firebase URL Extractor starting..."
     )
 
-    app.run_polling(
-        drop_pending_updates=True
-    )
+    # Explicit event loop for Python 3.12
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+
+        app.run_polling(
+            drop_pending_updates=True,
+            close_loop=False
+        )
+
+    finally:
+
+        pending = asyncio.all_tasks(loop)
+
+        for task in pending:
+            task.cancel()
+
+        if pending:
+            loop.run_until_complete(
+                asyncio.gather(
+                    *pending,
+                    return_exceptions=True
+                )
+            )
+
+        loop.close()
 
 
 if __name__ == "__main__":
     main()
-    
